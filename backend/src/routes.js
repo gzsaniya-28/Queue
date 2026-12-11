@@ -1,107 +1,52 @@
 import { Router } from 'express';
-import { authenticate, allowRoles } from './auth.js';
-
-const router = Router();
-router.get('/health', (_req, res) => res.json({ status: 'ok' }));
+import { db } from './database.js';
+import { authenticate, allowRoles, signSession } from './auth.js';
+import { hashPassword, verifyPassword } from './password.js';
+const router=Router();
+const send=(res,data,status=200)=>res.status(status).json({data});
+const fail=(res,message,status=400)=>res.status(status).json({error:message});
+const note=(user_id,title,message)=>db.prepare('INSERT INTO notifications(user_id,title,message) VALUES(?,?,?)').run(user_id,title,message);
+const userSafe=(u)=>({id:u.id,name:u.name,full_name:u.name,email:u.email,role:u.role,department:u.department,usn:u.usn,college_id:u.usn,designation:u.designation,availability_status:u.availability});
+router.get('/health',(_q,res)=>send(res,{status:'ok',database:'sqlite'}));
+router.post('/auth/register', (req,res)=>{
+ const {name,full_name,email,password,role='student',department,usn,designation}=req.body||{}; const fullname=(name||full_name||'').trim();
+ if(fullname.length<2||!/^\S+@\S+\.\S+$/.test(email||'')||(password||'').length<8)return fail(res,'Enter a name, valid email, and password with at least 8 characters.');
+ if(role!=='student')return fail(res,'Public registration is available for students only.');
+ try { const result=db.prepare('INSERT INTO users(name,email,password_hash,role,department,usn) VALUES(?,?,?,\'student\',?,?)').run(fullname,email.trim().toLowerCase(),hashPassword(password),department||null,usn||null); const u=db.prepare('SELECT * FROM users WHERE id=?').get(result.lastInsertRowid); return send(res,{token:signSession(u),user:userSafe(u)},201); } catch(e){return fail(res,e.code==='ERR_SQLITE_CONSTRAINT_UNIQUE'?'An account with this email already exists.':'Could not create account.');}
+});
+router.post('/auth/login',(req,res)=>{ const u=db.prepare('SELECT * FROM users WHERE email=? COLLATE NOCASE').get((req.body?.email||'').trim()); if(!u||!u.is_active||!verifyPassword(req.body?.password||'',u.password_hash))return fail(res,'Email or password is incorrect.',401); return send(res,{token:signSession(u),user:userSafe(u)}); });
 router.use(authenticate);
-
-function result(res, data, error, status = 200) {
-  if (error) return res.status(error.code === '42501' ? 403 : 400).json({ error: error.message });
-  return res.status(status).json({ data });
-}
-
-router.get('/me', (req, res) => res.json({ data: { user: req.user, profile: req.profile } }));
-router.patch('/me', async (req, res) => {
-  const allowed = ['full_name', 'department', 'college_id'];
-  const updates = Object.fromEntries(Object.entries(req.body).filter(([key]) => allowed.includes(key)));
-  const r = await req.supabase.from('ql_profiles').update(updates).eq('id', req.user.id).select().single();
-  result(res, r.data, r.error);
-});
-
-router.get('/centres', async (req, res) => {
-  const r = await req.supabase.from('ql_service_centres').select('*, services:ql_services(*)').eq('is_active', true).order('name');
-  result(res, r.data, r.error);
-});
-router.get('/services', async (req, res) => {
-  let q = req.supabase.from('ql_services').select('*, service_centres:ql_service_centres(name)').eq('is_active', true).order('name');
-  if (req.query.centre) q = q.eq('centre_id', req.query.centre);
-  const r = await q;
-  result(res, r.data, r.error);
-});
-router.post('/queue/tokens', allowRoles('student'), async (req, res) => {
-  const r = await req.supabase.rpc('ql_create_queue_token', { p_service_id: req.body.serviceId });
-  result(res, r.data, r.error, 201);
-});
-router.get('/queue/tokens', async (req, res) => {
-  const r = await req.supabase.from('ql_queue_tokens').select('*, services:ql_services(name, average_service_minutes), service_centres:ql_service_centres(name), counters:ql_counters(name)').order('created_at', { ascending: false }).limit(100);
-  result(res, r.data, r.error);
-});
-router.get('/queue/active', allowRoles('student'), async (req, res) => {
-  const r = await req.supabase.from('ql_queue_tokens').select('*, services:ql_services(name, average_service_minutes), service_centres:ql_service_centres(name)').eq('student_id', req.user.id).in('status', ['waiting', 'called', 'serving']).order('created_at');
-  result(res, r.data, r.error);
-});
-router.get('/queue/tokens/:id/position', allowRoles('student'), async (req, res) => {
-  const r = await req.supabase.rpc('ql_get_queue_position', { p_token_id: req.params.id });
-  result(res, r.data, r.error);
-});
-router.post('/queue/tokens/:id/cancel', allowRoles('student'), async (req, res) => {
-  const r = await req.supabase.rpc('ql_cancel_queue_token', { p_token_id: req.params.id });
-  result(res, r.data, r.error);
-});
-router.post('/queue/next', allowRoles('staff', 'admin'), async (req, res) => {
-  const r = await req.supabase.rpc('ql_call_next_queue_token', { p_counter_id: req.body.counterId });
-  result(res, r.data, r.error);
-});
-router.post('/queue/tokens/:id/complete', allowRoles('staff', 'admin'), async (req, res) => {
-  const r = await req.supabase.rpc('ql_transition_queue_token', { p_token_id: req.params.id, p_new_status: 'completed' });
-  result(res, r.data, r.error);
-});
-
-router.get('/teachers', async (req, res) => {
-  let q = req.supabase.from('ql_teacher_profiles').select('*, profiles:ql_profiles!ql_teacher_profiles_user_id_fkey(id, full_name, department)').order('created_at');
-  if (req.query.department) q = q.eq('department', req.query.department);
-  const r = await q;
-  result(res, r.data, r.error);
-});
-router.patch('/teachers/me/availability', allowRoles('teacher'), async (req, res) => {
-  const r = await req.supabase.from('ql_teacher_profiles').update({ availability_status: req.body.status }).eq('user_id', req.user.id).select().single();
-  result(res, r.data, r.error);
-});
-router.get('/meetings', async (req, res) => {
-  const r = await req.supabase.from('ql_meeting_tokens').select('*, student:ql_profiles!ql_meeting_tokens_student_id_fkey(id, full_name, department, college_id), teacher:ql_profiles!ql_meeting_tokens_teacher_id_fkey(id, full_name, department)').order('created_at', { ascending: false }).limit(200);
-  result(res, r.data, r.error);
-});
-router.post('/meetings', allowRoles('student'), async (req, res) => {
-  const { teacherId, reason, meetingType } = req.body;
-  const r = await req.supabase.rpc('ql_create_meeting_token', { p_teacher_id: teacherId, p_reason: reason, p_meeting_type: meetingType });
-  result(res, r.data, r.error, 201);
-});
-router.post('/meetings/:id/action', async (req, res) => {
-  const allowed = ['schedule', 'accept', 'start', 'complete', 'reject', 'cancel'];
-  if (!allowed.includes(req.body.action)) return res.status(400).json({ error: 'Unknown meeting action.' });
-  const { action, scheduledAt, message } = req.body;
-  const r = await req.supabase.rpc('ql_transition_meeting_token', {
-    p_token_id: req.params.id, p_action: action, p_scheduled_at: scheduledAt || null, p_message: message || null,
-  });
-  result(res, r.data, r.error);
-});
-router.get('/notifications', async (req, res) => {
-  const r = await req.supabase.from('ql_notifications').select('*').order('created_at', { ascending: false }).limit(50);
-  result(res, r.data, r.error);
-});
-router.post('/notifications/:id/read', async (req, res) => {
-  const r = await req.supabase.from('ql_notifications').update({ is_read: true }).eq('id', req.params.id).select().single();
-  result(res, r.data, r.error);
-});
-
-router.get('/staff/overview', allowRoles('staff', 'admin'), async (req, res) => {
-  const [tokens, counters] = await Promise.all([
-    req.supabase.from('ql_queue_tokens').select('*, services:ql_services(name), service_centres:ql_service_centres(name), counters:ql_counters(name)').in('status', ['waiting', 'called', 'serving']).order('created_at'),
-    req.supabase.from('ql_counters').select('*, service_centres:ql_service_centres(name)').eq('is_active', true).order('name'),
-  ]);
-  if (tokens.error) return result(res, null, tokens.error);
-  if (counters.error) return result(res, null, counters.error);
-  res.json({ data: { tokens: tokens.data, counters: counters.data } });
-});
-
+router.get('/me',(req,res)=>send(res,{user:{id:req.user.id,email:req.user.email},profile:req.user}));
+router.patch('/me',(req,res)=>{const {name,department,usn}=req.body||{}; db.prepare('UPDATE users SET name=COALESCE(?,name),department=COALESCE(?,department),usn=COALESCE(?,usn) WHERE id=?').run(name||null,department||null,usn||null,req.user.id); return send(res,userSafe(db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id)));});
+router.get('/centres',(_q,res)=>send(res,db.prepare('SELECT c.*, (SELECT json_group_array(json_object(\'id\',s.id,\'name\',s.name)) FROM services s WHERE s.centre_id=c.id AND s.is_active=1) services FROM service_centres c WHERE is_active=1 ORDER BY name').all().map(c=>({...c,services:JSON.parse(c.services)}))));
+router.get('/services',(req,res)=>send(res,db.prepare(`SELECT s.*,c.name AS centre_name FROM services s JOIN service_centres c ON c.id=s.centre_id WHERE s.is_active=1 ${req.query.centre?'AND c.id=?':''} ORDER BY s.name`).all(...(req.query.centre?[req.query.centre]:[])).map(s=>({...s,service_centres:{name:s.centre_name}}))));
+const tokenRows=`SELECT q.*,s.name AS service_name,s.average_service_minutes,c.name AS centre_name,k.name AS counter_name,u.name AS student_name FROM queue_tokens q JOIN services s ON s.id=q.service_id JOIN service_centres c ON c.id=s.centre_id LEFT JOIN counters k ON k.id=q.counter_id JOIN users u ON u.id=q.student_id`;
+router.post('/queue/tokens',allowRoles('student'),(req,res)=>{const svc=db.prepare('SELECT * FROM services WHERE id=? AND is_active=1').get(req.body?.serviceId);if(!svc)return fail(res,'Choose an available service.');if(db.prepare("SELECT 1 FROM queue_tokens WHERE student_id=? AND status IN ('waiting','called','serving')").get(req.user.id))return fail(res,'You already have an active queue token.');const day=new Date().toISOString().slice(0,10);const tx=db.transaction(()=>{db.prepare('INSERT INTO queue_sequences(service_id,day,value) VALUES(?,?,1) ON CONFLICT(service_id) DO UPDATE SET day=excluded.day,value=CASE WHEN queue_sequences.day=excluded.day THEN queue_sequences.value+1 ELSE 1 END').run(svc.id,day);const n=db.prepare('SELECT value FROM queue_sequences WHERE service_id=?').get(svc.id).value;const id=db.prepare("INSERT INTO queue_tokens(token_number,student_id,service_id,status) VALUES(?,?,?,'waiting')").run(`${svc.name.slice(0,2).toUpperCase()}-${String(n).padStart(3,'0')}`,req.user.id,svc.id).lastInsertRowid;return id;});const id=tx(); return send(res,db.prepare(tokenRows+' WHERE q.id=?').get(id),201);});
+router.get('/queue/tokens',(req,res)=>{let sql=tokenRows,params=[];if(req.user.role==='student'){sql+=' WHERE q.student_id=?';params=[req.user.id]}else if(req.user.role==='staff'){sql+=' JOIN counters assigned ON assigned.id=q.counter_id WHERE assigned.assigned_staff_id=?';params=[req.user.id]} sql+=' ORDER BY q.created_at DESC LIMIT 200';return send(res,db.prepare(sql).all(...params).map(shapeToken));});
+function shapeToken(t){return {...t,services:{name:t.service_name,average_service_minutes:t.average_service_minutes},service_centres:{name:t.centre_name},counters:t.counter_name?{name:t.counter_name}:null}}
+router.get('/queue/active',allowRoles('student'),(req,res)=>send(res,db.prepare(tokenRows+" WHERE q.student_id=? AND q.status IN ('waiting','called','serving') ORDER BY q.created_at").all(req.user.id).map(shapeToken)));
+router.get('/queue/tokens/:id/position',allowRoles('student'),(req,res)=>{const t=db.prepare('SELECT * FROM queue_tokens WHERE id=? AND student_id=?').get(req.params.id,req.user.id);if(!t)return fail(res,'Token not found.',404);const position=t.status==='waiting'?db.prepare("SELECT COUNT(*) n FROM queue_tokens WHERE service_id=? AND status='waiting' AND created_at<=?").get(t.service_id,t.created_at).n:null;const mins=db.prepare('SELECT average_service_minutes FROM services WHERE id=?').get(t.service_id).average_service_minutes;return send(res,{position,estimated_wait_minutes:position?Math.max(0,(position-1)*mins):0});});
+router.post('/queue/tokens/:id/cancel',allowRoles('student'),(req,res)=>{const t=db.prepare("SELECT * FROM queue_tokens WHERE id=? AND student_id=? AND status='waiting'").get(req.params.id,req.user.id);if(!t)return fail(res,'Only a waiting token can be cancelled.');db.prepare("UPDATE queue_tokens SET status='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=?").run(t.id);note(req.user.id,'Queue token cancelled',`${t.token_number} was cancelled.`);return send(res,{ok:true});});
+router.post('/queue/next',allowRoles('staff','admin'),(req,res)=>{const counter=db.prepare('SELECT * FROM counters WHERE id=? AND is_active=1').get(req.body?.counterId);if(!counter||req.user.role==='staff'&&counter.assigned_staff_id!==req.user.id)return fail(res,'This counter is not assigned to your account.',403);const active=db.prepare("SELECT id FROM queue_tokens WHERE counter_id=? AND status IN ('called','serving')").get(counter.id);if(active)return fail(res,'Complete the current token before calling another.');const next=db.prepare("SELECT q.* FROM queue_tokens q JOIN services s ON s.id=q.service_id WHERE s.centre_id=? AND q.status='waiting' ORDER BY q.created_at LIMIT 1").get(counter.centre_id);if(!next)return fail(res,'There are no waiting tokens.');db.transaction(()=>{db.prepare("UPDATE queue_tokens SET status='called',counter_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='waiting'").run(counter.id,next.id);note(next.student_id,'Your token was called',`${next.token_number} is ready at ${counter.name}.`);})();return send(res,shapeToken(db.prepare(tokenRows+' WHERE q.id=?').get(next.id)));});
+router.post('/queue/tokens/:id/start',allowRoles('staff','admin'),(req,res)=>{const t=db.prepare("SELECT q.*,c.assigned_staff_id FROM queue_tokens q LEFT JOIN counters c ON c.id=q.counter_id WHERE q.id=? AND q.status='called'").get(req.params.id);if(!t)return fail(res,'Only a called token can start service.');if(req.user.role==='staff'&&t.assigned_staff_id!==req.user.id)return fail(res,'This token is not assigned to your counter.',403);db.prepare("UPDATE queue_tokens SET status='serving',updated_at=CURRENT_TIMESTAMP WHERE id=?").run(t.id);note(t.student_id,'Service started',`${t.token_number} is now being served.`);return send(res,{ok:true});});
+router.post('/queue/tokens/:id/complete',allowRoles('staff','admin'),(req,res)=>{const t=db.prepare("SELECT q.*,c.assigned_staff_id FROM queue_tokens q LEFT JOIN counters c ON c.id=q.counter_id WHERE q.id=? AND q.status IN ('called','serving')").get(req.params.id);if(!t)return fail(res,'Token is not currently being served.');if(req.user.role==='staff'&&t.assigned_staff_id!==req.user.id)return fail(res,'This token is not assigned to your counter.',403);db.prepare("UPDATE queue_tokens SET status='completed',updated_at=CURRENT_TIMESTAMP WHERE id=?").run(t.id);note(t.student_id,'Service completed',`${t.token_number} has been completed.`);return send(res,{ok:true});});
+router.post('/queue/tokens/:id/skip',allowRoles('staff','admin'),(req,res)=>{const t=db.prepare("SELECT q.*,c.assigned_staff_id FROM queue_tokens q LEFT JOIN counters c ON c.id=q.counter_id WHERE q.id=? AND q.status IN ('called','serving')").get(req.params.id);if(!t)return fail(res,'Token is not active.');if(req.user.role==='staff'&&t.assigned_staff_id!==req.user.id)return fail(res,'This token is not assigned to your counter.',403);db.prepare("UPDATE queue_tokens SET status='skipped',updated_at=CURRENT_TIMESTAMP WHERE id=?").run(t.id);note(t.student_id,'Token skipped',`${t.token_number} was skipped. Please contact the counter.`);return send(res,{ok:true});});
+router.get('/teachers',(req,res)=>{const rows=db.prepare("SELECT * FROM users WHERE role='teacher' AND is_active=1 ORDER BY name").all();return send(res,rows.filter(t=>!req.query.department||t.department===req.query.department).map(t=>({user_id:t.id,designation:t.designation,availability_status:t.availability,profiles:{id:t.id,full_name:t.name,department:t.department}})));});
+router.patch('/teachers/me/availability',allowRoles('teacher'),(req,res)=>{if(!['available','busy','in_class','unavailable'].includes(req.body?.status))return fail(res,'Invalid availability status.');db.prepare('UPDATE users SET availability=? WHERE id=?').run(req.body.status,req.user.id);return send(res,{availability_status:req.body.status});});
+const meetingRows=`SELECT m.*,s.name student_name,s.department student_department,s.usn student_usn,t.name teacher_name,t.department teacher_department FROM meeting_requests m JOIN users s ON s.id=m.student_id JOIN users t ON t.id=m.teacher_id`;
+function shapeMeeting(m){return {...m,token_number:m.meeting_token,created_at:m.requested_at,student:{id:m.student_id,full_name:m.student_name,department:m.student_department,college_id:m.student_usn},teacher:{id:m.teacher_id,full_name:m.teacher_name,department:m.teacher_department},teacher_message:m.teacher_response}}
+router.get('/meetings',allowRoles('student','teacher','admin'),(req,res)=>{let sql=meetingRows,params=[];if(req.user.role==='student'){sql+=' WHERE m.student_id=?';params=[req.user.id]}else if(req.user.role==='teacher'){sql+=' WHERE m.teacher_id=?';params=[req.user.id]}sql+=' ORDER BY m.requested_at DESC LIMIT 200';return send(res,db.prepare(sql).all(...params).map(shapeMeeting));});
+router.post('/meetings',allowRoles('student'),(req,res)=>{const {teacherId,reason,meetingType}=req.body||{};if(!reason?.trim()||reason.length>1000)return fail(res,'Enter a meeting reason (up to 1000 characters).');if(!['In-person','Online','Academic Doubt','Project Discussion','Assignment Clarification','Mentorship','Personal Discussion','Other'].includes(meetingType))return fail(res,'Choose a valid meeting type.');if(!db.prepare("SELECT 1 FROM users WHERE id=? AND role='teacher' AND is_active=1").get(teacherId))return fail(res,'Teacher not found.');const day=new Date().toISOString().slice(0,10);const tx=db.transaction(()=>{db.prepare('INSERT INTO meeting_sequences(day,value) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET value=value+1').run(day);const n=db.prepare('SELECT value FROM meeting_sequences WHERE day=?').get(day).value;const id=db.prepare("INSERT INTO meeting_requests(meeting_token,student_id,teacher_id,reason,meeting_type,status) VALUES(?,?,?,?,?,'pending')").run(`MT-${day.replaceAll('-','')}-${String(n).padStart(3,'0')}`,req.user.id,teacherId,reason.trim(),meetingType).lastInsertRowid;note(teacherId,'New meeting request',`${req.user.name} requested a meeting.`);return id;});return send(res,shapeMeeting(db.prepare(meetingRows+' WHERE m.id=?').get(tx())),201);});
+router.post('/meetings/:id/action',(req,res)=>{const {action,scheduledAt,message}=req.body||{};const m=db.prepare('SELECT * FROM meeting_requests WHERE id=?').get(req.params.id);if(!m)return fail(res,'Meeting request not found.',404);if(req.user.role==='teacher'&&m.teacher_id!==req.user.id||req.user.role==='student'&&m.student_id!==req.user.id||!['teacher','student','admin'].includes(req.user.role))return fail(res,'You cannot manage this meeting.',403);const transitions={accept:['pending','accepted'],schedule:['pending','scheduled'],reject:['pending','rejected'],start:[['accepted','scheduled'],'in_progress'],complete:['in_progress','completed'],cancel:[['pending','scheduled','accepted'],'cancelled']};if(!transitions[action])return fail(res,'Unknown meeting action.');const [from,to]=transitions[action];if(!(Array.isArray(from)?from:[from]).includes(m.status))return fail(res,`Cannot ${action} a ${m.status} meeting.`);if(action==='schedule'&&(!scheduledAt||new Date(scheduledAt)<=new Date()))return fail(res,'Choose a future meeting date and time.');db.transaction(()=>{db.prepare('UPDATE meeting_requests SET status=?,scheduled_at=CASE WHEN ? IS NOT NULL THEN ? ELSE scheduled_at END,teacher_response=CASE WHEN ? IS NOT NULL THEN ? ELSE teacher_response END WHERE id=?').run(to,action==='schedule'?scheduledAt:null,scheduledAt||null,message||null,message||null,m.id);const recipient=action==='cancel'?(req.user.role==='teacher'?m.student_id:m.teacher_id):(req.user.role==='student'?m.teacher_id:m.student_id);note(recipient,'Meeting '+to.replaceAll('_',' '),message||`Your meeting ${m.meeting_token} is now ${to.replaceAll('_',' ')}${scheduledAt?' for '+new Date(scheduledAt).toLocaleString():''}.`);})();return send(res,shapeMeeting(db.prepare(meetingRows+' WHERE m.id=?').get(m.id)));});
+router.get('/notifications',(req,res)=>send(res,db.prepare('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100').all(req.user.id)));
+router.post('/notifications/:id/read',(req,res)=>{const r=db.prepare('UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?').run(req.params.id,req.user.id);if(!r.changes)return fail(res,'Notification not found.',404);return send(res,{ok:true});});
+router.get('/staff/overview',allowRoles('staff','admin'),(req,res)=>{const counters=db.prepare(`SELECT c.*,sc.name centre_name FROM counters c JOIN service_centres sc ON sc.id=c.centre_id WHERE c.is_active=1 ${req.user.role==='staff'?'AND c.assigned_staff_id=?':''} ORDER BY c.name`).all(...(req.user.role==='staff'?[req.user.id]:[])).map(c=>({...c,service_centres:{name:c.centre_name}}));let tokens=db.prepare(tokenRows+" WHERE q.status IN ('waiting','called','serving') ORDER BY q.created_at").all().map(shapeToken);if(req.user.role==='staff'){const ids=counters.map(c=>c.id);tokens=tokens.filter(t=>ids.includes(t.counter_id)||t.status==='waiting'&&counters.some(c=>c.centre_id===db.prepare('SELECT centre_id FROM services WHERE id=?').get(t.service_id)?.centre_id));}return send(res,{tokens,counters});});
+router.get('/admin/summary',allowRoles('admin'),(_q,res)=>send(res,{users:db.prepare('SELECT role,COUNT(*) count FROM users GROUP BY role').all(),centres:db.prepare('SELECT COUNT(*) count FROM service_centres').get().count,tokens:db.prepare('SELECT status,COUNT(*) count FROM queue_tokens GROUP BY status').all(),meetings:db.prepare('SELECT status,COUNT(*) count FROM meeting_requests GROUP BY status').all()}));
+router.get('/admin/users',allowRoles('admin'),(_q,res)=>send(res,db.prepare('SELECT id,name,full_name,email,role,department,usn,designation,is_active,created_at FROM users ORDER BY role,name').all()));
+router.post('/admin/users',allowRoles('admin'),(req,res)=>{const {name,email,password,role,department,usn,designation}=req.body||{};if(!name||!email||!password||!['student','teacher','staff','admin'].includes(role))return fail(res,'Name, email, password, and a valid role are required.');try{const id=db.prepare('INSERT INTO users(name,email,password_hash,role,department,usn,designation) VALUES(?,?,?,?,?,?,?)').run(name.trim(),email.trim().toLowerCase(),hashPassword(password),role,department||null,usn||null,designation||null).lastInsertRowid;return send(res,userSafe(db.prepare('SELECT * FROM users WHERE id=?').get(id)),201);}catch{return fail(res,'Email already exists.');}});
+router.patch('/admin/users/:id',allowRoles('admin'),(req,res)=>{const {name,role,department,usn,designation,is_active}=req.body||{};if(role&&!['student','teacher','staff','admin'].includes(role))return fail(res,'Invalid role.');db.prepare('UPDATE users SET name=COALESCE(?,name),role=COALESCE(?,role),department=COALESCE(?,department),usn=COALESCE(?,usn),designation=COALESCE(?,designation),is_active=COALESCE(?,is_active) WHERE id=?').run(name||null,role||null,department||null,usn||null,designation||null,is_active===undefined?null:(is_active?1:0),req.params.id);return send(res,{ok:true});});
+router.post('/admin/centres',allowRoles('admin'),(req,res)=>{const {name,description,location}=req.body||{};if(!name)return fail(res,'Centre name is required.');const id=db.prepare('INSERT INTO service_centres(name,description,location) VALUES(?,?,?)').run(name,description||'',location||'').lastInsertRowid;return send(res,{id,name,description,location},201);});
+router.post('/admin/services',allowRoles('admin'),(req,res)=>{const {name,centre_id,average_service_minutes}=req.body||{};if(!name||!centre_id)return fail(res,'Service name and centre are required.');const id=db.prepare('INSERT INTO services(name,centre_id,average_service_minutes) VALUES(?,?,?)').run(name,centre_id,average_service_minutes||5).lastInsertRowid;return send(res,{id,name},201);});
+router.post('/admin/counters',allowRoles('admin'),(req,res)=>{const {name,centre_id,assigned_staff_id}=req.body||{};if(!name||!centre_id)return fail(res,'Counter name and centre are required.');const id=db.prepare('INSERT INTO counters(name,centre_id,assigned_staff_id) VALUES(?,?,?)').run(name,centre_id,assigned_staff_id||null).lastInsertRowid;return send(res,{id,name},201);});
+router.get('/admin/data',allowRoles('admin'),(_q,res)=>send(res,{users:db.prepare('SELECT id,name,email,role,department,is_active FROM users ORDER BY name').all(),centres:db.prepare('SELECT * FROM service_centres ORDER BY name').all(),services:db.prepare('SELECT s.*,c.name centre_name FROM services s JOIN service_centres c ON c.id=s.centre_id').all(),counters:db.prepare('SELECT k.*,c.name centre_name FROM counters k JOIN service_centres c ON c.id=k.centre_id').all(),tokens:db.prepare(tokenRows+' ORDER BY q.created_at DESC LIMIT 100').all().map(shapeToken),meetings:db.prepare(meetingRows+' ORDER BY m.requested_at DESC LIMIT 100').all().map(shapeMeeting)}));
 export default router;

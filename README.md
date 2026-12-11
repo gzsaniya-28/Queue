@@ -1,68 +1,79 @@
 # QueueLess
 
-QueueLess is a campus queue and student–teacher meeting app built with React, Express, and Supabase. It keeps service-centre queues and teacher meeting requests as separate workflows while using the same account and notification system.
+QueueLess is a local-first campus queue and student–teacher meeting application. React and Vite provide the responsive dashboard, Express exposes a role-checked REST API, and SQLite stores accounts, queues, meetings, and notifications on the computer running the app. No cloud account is needed.
 
-## What is included
+## Features
 
-- Student email/password registration and sign in through Supabase Auth.
-- Student queue token creation, live token status, queue position and estimated wait, token history, and cancellation.
-- Service-centre and service directory.
-- Staff queue overview, assigned counters, calling the next token, and completing service.
-- Teacher directory with name search and department filter, profile availability, meeting request creation, and meeting tracking.
-- Teacher request handling: schedule, accept now, start, complete, reject, or cancel where permitted.
-- In-app notifications and Supabase Realtime subscriptions.
-- Responsive student, teacher, and staff dashboards.
-- Supabase RLS policies and database functions for token allocation and valid lifecycle transitions.
+- Student registration and sign-in with salted password hashing and role-protected JWT sessions.
+- Examination, accounts, library, and administration service directories; persistent queue tokens, estimated positions, cancellation, and history.
+- Staff counters can call the next token, start service, and complete active work. Students see queue and meeting changes through four-second polling.
+- Searchable teacher directory, meeting requests, teacher availability, accept/schedule/reject/start/complete actions, and stored notifications.
+- Admin can inspect users, centres, services, counters, queues, and meetings. The API includes admin endpoints to add users, centres, services, and counters and activate/deactivate accounts.
+- Seed/reset scripts provide a complete demonstration dataset.
 
-## Requirements
+## Stack and layout
 
-- Node.js 20 or newer and npm.
-- A Supabase project.
+- Frontend: React 18, Vite, JavaScript, Lucide React, CSS design system.
+- Backend: Node.js, Express, built-in SQLite and crypto APIs.
+- Data file: `backend/database/queueless.sqlite` (created on first backend start).
 
-## Setup
+```text
+backend/src/       Express API, SQLite schema, auth, demo seed
+frontend/src/      React app, API client, styles
+```
 
-1. Copy `.env.example` to `.env` in the repository root.
-2. Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY` from the Supabase project. Use the anon/publishable key for both app clients. Optionally set `FRONTEND_ORIGIN` when serving the API and web app from different origins.
-3. Keep `SUPABASE_SERVICE_ROLE_KEY` out of frontend configuration. The running app does not need it: the API verifies each user's access token and uses that token for database requests so RLS remains active. The optional demo-account seeder uses it on the backend only.
-4. In Supabase SQL Editor, run `supabase/migrations/202612110001_initial.sql`.
-5. In Supabase SQL Editor, run `supabase/seed.sql` to add sample college queues, services, and counters. This is optional and repeatable.
-6. For demo logins, add your Supabase **service role key** and a long `DEMO_PASSWORD` to the root `.env` (backend only), then run:
+## Requirements and installation
 
-   ```bash
-   npm run seed:demo -w backend
-   ```
+Use Node.js 24+ and npm on Windows (QueueLess uses the built-in `node:sqlite` driver). From this directory:
 
-   The login page will offer demo student, admin, and three teacher accounts. They all use the password in `DEMO_PASSWORD`. Only use this seeder on a demo/test Supabase project. The demo student is available for queue-token and meeting examples; the seeded faculty demonstrate different availability states.
-7. For your own accounts, registration creates a student profile. After verifying a staff member or teacher, an administrator can promote the profile in Supabase SQL Editor. Example:
+```powershell
+npm install
+Copy-Item .env.example .env
+npm run reset:demo
+npm run dev
+```
 
-   ```sql
-   update public.ql_profiles set role = 'teacher', department = 'Computer Science' where id = 'AUTH_USER_UUID';
-   insert into public.ql_teacher_profiles(user_id, designation, availability_status)
-   values ('AUTH_USER_UUID', 'Assistant Professor', 'unavailable');
-   ```
+Open the Vite URL shown in the terminal (normally `http://localhost:5173`). The API listens at `http://localhost:4000`; `/api/health` reports backend and SQLite status. The database schema is initialized automatically on first API start. Seeding is a separate command and does not run on every restart.
 
-   For staff, set `role = 'staff'` and insert the staff user's UUID and authorized counter UUID into `public.ql_staff_assignments`. Admin promotion uses `role = 'admin'`.
-8. Install and start the app:
+To run services separately, use `npm run dev -w backend` and `npm run dev -w frontend` in separate terminals. For a production frontend bundle use `npm run build`.
 
-   ```bash
-   npm install
-   npm run dev
-   ```
+To verify the main demonstration flows, start the backend and run `npm run verify:demo` in another terminal. This checks registration, login, role restrictions, queue lifecycle, meeting lifecycle, notifications, and admin data against the local SQLite database.
 
-   The web app runs at Vite's local URL (normally `http://localhost:5173`) and the API listens on port `4000`.
+## Demo credentials
 
-## Security notes
+All seeded demo accounts use **`QueueLess2026!`** by default. Set `DEMO_PASSWORD` in `.env` before resetting if you want another password.
 
-- Only public Supabase keys belong in the browser. The root `.env` is ignored by Git.
-- Role and authorization checks run in the API and database. Registration metadata cannot set a role.
-- Sensitive lifecycle operations use `SECURITY DEFINER` functions that verify `auth.uid()`, role, ownership/assignment, and allowed status changes.
-- RLS is enabled on every application table. The API sends each user's access token with database queries rather than using a service-role client.
-- QueueLess stores its app data in `ql_*` tables to avoid collisions with similarly named tables in an existing Supabase project. The migration attempts to add `ql_queue_tokens`, `ql_meeting_tokens`, and `ql_notifications` to `supabase_realtime` when that publication exists.
+| Role | Email |
+| --- | --- |
+| Admin | `admin@queueless.com` |
+| Student | `student@queueless.com` |
+| Teacher | `teacher@queueless.com` |
+| Staff | `staff@queueless.com` |
 
-## Database model
+Additional accounts: `ananya@queueless.com`, `rohan@queueless.com`, `sana@queueless.com`, `vikram@queueless.com`, `kiran@queueless.com`, and `neha@queueless.com`, plus more students.
 
-The migration defines `ql_profiles`, `ql_service_centres`, `ql_services`, `ql_counters`, `ql_counter_services`, `ql_staff_assignments`, `ql_queue_sequences`, `ql_queue_tokens`, `ql_queue_token_history`, `ql_teacher_profiles`, `ql_meeting_sequences`, `ql_meeting_tokens`, `ql_meeting_token_history`, and `ql_notifications`. It does not delete, rename, or change the columns of existing tables.
+## Live demonstration
 
-## API
+1. Sign in as the student and open **My queue**. Create a second token if there is no active token, then track its position.
+2. In a separate browser profile/window, sign in as `staff@queueless.com`. Call next, start serving, then complete the token. The student view refreshes automatically and receives in-app notifications.
+3. As student, open **Meet your teacher**, select a teacher and submit a reason.
+4. Sign in as that teacher in another browser profile. Review the request, accept it or schedule a future time, then start and complete the meeting.
+5. Sign in as admin to inspect user, centre, queue, and meeting records.
 
-All authenticated routes are under `/api`. The public health check is `/api/health`. Protected routes expose the current profile, services, queue token operations, teacher directory and availability, meeting requests and lifecycle actions, notifications, and staff overview. See `backend/src/routes.js` for request shapes.
+The seeded student begins with an active Examination Section token and a pending request to Dr. Meera Nair. Sessions are stored per tab, so use a fresh tab or browser profile for each role during the demonstration.
+
+## Database and reset
+
+SQLite enables foreign keys and uses transactions for token allocation and meeting creation. The default data file persists across restarts. Run `npm run seed:demo -w backend` to add demo users and data to an empty database. Run `npm run reset:demo` to restore the sample dataset; this explicitly clears the QueueLess database tables, so export the SQLite file first if you want to preserve local changes.
+
+## Troubleshooting
+
+- **`node:sqlite` is unavailable:** install Node.js 24 LTS and restart the terminal.
+- **Port already in use:** change `API_PORT` in `.env`; update `VITE_API_URL` if the API port changes.
+- **Demo sign-in fails:** run `npm run reset:demo` and use the shared password above.
+- **Frontend cannot reach API:** keep both `npm run dev` processes running and check `http://localhost:4000/api/health`.
+- **Want a clean database:** stop the backend and run `npm run reset:demo`.
+
+## Security and scope
+
+Passwords are salted scrypt hashes using Node's built-in crypto; JWTs expire after seven days. Backend middleware enforces user roles and ownership on queue, meeting, and admin operations. The package registry was unreachable in this environment, so bcrypt could not be installed; the project uses Node's secure built-in scrypt implementation instead. Demo accounts and the default local JWT secret are for a classroom demo; use your own `JWT_SECRET` and `DEMO_PASSWORD` before exposing the server beyond localhost. Admin management operations are available through `/api/admin/*`; the admin screen supports adding users, centres, services and counters, toggling account access, and reviewing live records.

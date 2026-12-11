@@ -1,0 +1,3 @@
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+export function hashPassword(password){const salt=randomBytes(16);const derived=scryptSync(password,salt,64,{N:16384,r:8,p:1});return `scrypt$16384$${salt.toString('hex')}$${derived.toString('hex')}`;}
+export function verifyPassword(password,encoded){try{const [kind,n,saltHex,hashHex]=encoded.split('$');if(kind!=='scrypt')return false;const expected=Buffer.from(hashHex,'hex');const actual=scryptSync(password,Buffer.from(saltHex,'hex'),expected.length,{N:Number(n),r:8,p:1});return expected.length===actual.length&&timingSafeEqual(expected,actual);}catch{return false;}}
